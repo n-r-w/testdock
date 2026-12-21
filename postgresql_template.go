@@ -19,14 +19,16 @@ type PostgresTemplateOption func(*postgresTemplateConfig)
 // PostgresTemplateSetup prepares source data after automatic migrations finish.
 type PostgresTemplateSetup func(testing.TB, *pgxpool.Pool, Informer)
 
-// postgresTemplateConfig separates source preparation from per-clone database options.
+// postgresTemplateConfig defines source preparation and reusable-template identity.
 type postgresTemplateConfig struct {
-	databaseOptions []Option              // options executed only while creating the source database
+	databaseOptions []Option              // source options; reusable clones inherit lifecycle settings
 	setup           PostgresTemplateSetup // optional state preparation copied into every clone
+	key             string                // stable identity for shared preparation behavior
 }
 
-// WithPostgresTemplateOptions applies database options only while preparing the source database.
-// Cloned databases inherit the resulting state and do not execute these options again.
+// WithPostgresTemplateOptions configures the source database.
+// Reusable templates also use the server and lifecycle options for their clones.
+// Clones inherit the migrated state without applying migrations again.
 func WithPostgresTemplateOptions(options ...Option) PostgresTemplateOption {
 	return func(config *postgresTemplateConfig) {
 		config.databaseOptions = append(config.databaseOptions, options...)
@@ -34,6 +36,8 @@ func WithPostgresTemplateOptions(options ...Option) PostgresTemplateOption {
 }
 
 // WithPostgresTemplateSetup registers one-time source preparation after automatic migrations.
+// A shared template holds an operation slot during setup; use its supplied pool rather than calling
+// database helpers on the same DSN from the callback.
 func WithPostgresTemplateSetup(setup PostgresTemplateSetup) PostgresTemplateOption {
 	return func(config *postgresTemplateConfig) {
 		config.setup = setup
@@ -53,6 +57,7 @@ func NewPostgresTemplate(
 	config := postgresTemplateConfig{
 		databaseOptions: nil,
 		setup:           nil,
+		key:             "",
 	}
 	for _, option := range options {
 		option(&config)
@@ -68,12 +73,7 @@ func NewPostgresTemplate(
 		tb.Fatalf("cannot connect to postgres template: %v", err)
 	}
 	defer func() {
-		if closeErr := closeResourceWithTimeout(source.closeTimeout, func() error {
-			setupPool.Close()
-			return nil
-		}, func() string {
-			return source.closeTimeoutDetails("postgres template pgxpool", snapshotPgxPoolStats(setupPool))
-		}); closeErr != nil {
+		if closeErr := source.closePgxPool(setupPool, "postgres template pgxpool"); closeErr != nil {
 			tb.Fatalf("cannot close postgres template pool: %v", closeErr)
 		}
 	}()
@@ -99,34 +99,20 @@ func (template *PostgresTemplate) GetPgxPool(tb testing.TB) (*pgxpool.Pool, Info
 		WithRetryTimeout(template.source.retryTimeout),
 		WithTotalRetryDuration(template.source.totalRetryDuration),
 		WithCloseTimeout(template.source.closeTimeout),
-		withDatabaseTemplate(template.source.databaseName),
 	)
 
 	ctx := context.Background()
-	clone := newTDB(ctx, tb, pgxDriverName, resolvedDSN, cloneOptions)
-	pool, err := clone.connectPgxDB(ctx)
-	if err != nil {
-		tb.Fatalf("cannot connect to postgres clone: %v", err)
+	clone := newDatabaseConfig(tb, pgxDriverName, resolvedDSN)
+	clone.databaseTemplate = template.source.databaseName
+	if err := clone.prepareOptions(pgxDriverName, cloneOptions); err != nil {
+		tb.Fatalf("cannot configure postgres clone: %v", err)
 	}
 
-	// Close the child pool before the database cleanup registered by newTDB drops the clone.
-	tb.Cleanup(func() {
-		if closeErr := closeResourceWithTimeout(clone.closeTimeout, func() error {
-			pool.Close()
-			return nil
-		}, func() string {
-			return clone.closeTimeoutDetails("pgxpool", snapshotPgxPoolStats(pool))
-		}); closeErr != nil {
-			tb.Errorf("%v", closeErr)
-		}
-	})
-
-	return pool, clone
-}
-
-// withDatabaseTemplate selects the immutable PostgreSQL source copied by CREATE DATABASE.
-func withDatabaseTemplate(databaseName string) Option {
-	return func(database *testDB) {
-		database.databaseTemplate = databaseName
+	// The assigned Docker port must not create a separate limiter or reset the parent's live limit.
+	clone.maxParallelOperations = template.source.maxParallelOperations
+	clone.operationState = template.source.operationState
+	if err := clone.prepareDatabase(ctx, clone.operationState); err != nil {
+		tb.Fatalf("cannot create postgres template clone: %v", err)
 	}
+	return clone.openTestPgxPool(ctx)
 }

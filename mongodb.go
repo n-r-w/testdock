@@ -44,32 +44,23 @@ func GetMongoDatabase(tb testing.TB, dsn string, opt ...Option) (*mongov1.Databa
 		tb.Fatalf("cannot connect to mongo: %v", err)
 	}
 
-	tb.Cleanup(func() {
-		if tDB.mode != RunModeDocker {
-			// protect against closing connection during tests
-			clientClean, connectErr := tDB.connectMongoDB(ctx)
-			if connectErr != nil {
-				tb.Logf("cannot connect to mongo for cleanup: %v", connectErr)
-				return
-			}
-			defer func() {
-				if disconnectErr := clientClean.Disconnect(ctx); disconnectErr != nil {
-					tb.Logf("cannot disconnect mongo cleanup client: %v", disconnectErr)
-				}
-			}()
-
-			dbClean := clientClean.Database(tDB.databaseName)
-			if dropErr := dbClean.Drop(ctx); dropErr != nil {
-				tb.Logf("failed to drop database %s: %v", tDB.databaseName, dropErr)
-			}
-		}
-
-		if closeErr := disconnectWithTimeout(tDB.closeTimeout, client.Disconnect); closeErr != nil {
-			tb.Errorf("%v\n%s", closeErr, tDB.closeTimeoutDetails("mongo client", nil))
-		}
-	})
+	tb.Cleanup(func() { tDB.cleanupMongoDatabase(client.Disconnect, tDB.dropMongoDB) })
 
 	return client.Database(tDB.databaseName), tDB
+}
+
+// dropMongoDB uses a fresh client because the test may have disconnected its own.
+func (d *testDB) dropMongoDB(ctx context.Context) error {
+	client, err := d.connectMongoDB(ctx)
+	if err != nil {
+		return fmt.Errorf("connect to mongo for cleanup: %w", err)
+	}
+	defer func() {
+		if disconnectErr := client.Disconnect(ctx); disconnectErr != nil {
+			d.t.Logf("cannot disconnect mongo cleanup client: %v", disconnectErr)
+		}
+	}()
+	return client.Database(d.databaseName).Drop(ctx)
 }
 
 // connectMongoDB connects to MongoDB with retries.
@@ -80,9 +71,10 @@ func (d *testDB) connectMongoDB(ctx context.Context) (*mongov1.Client, error) {
 	)
 
 	url := d.url.replaceDatabase(d.databaseName)
+	dsn := url.string(false)
 
-	err = d.retryConnect(ctx, url.string(true), func() error {
-		client, err = mongov1.Connect(ctx, optionsv1.Client().ApplyURI(url.string(false)))
+	err = d.retryConnect(ctx, dsn, func() error {
+		client, err = mongov1.Connect(ctx, optionsv1.Client().ApplyURI(dsn))
 		if err != nil {
 			return fmt.Errorf("mongo connect: %w", err)
 		}
@@ -94,7 +86,7 @@ func (d *testDB) connectMongoDB(ctx context.Context) (*mongov1.Client, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("connect mongo url (%s): %w", url.string(false), err)
+		return nil, fmt.Errorf("connect mongo url (%s): %w", url.string(true), err)
 	}
 
 	return client, nil

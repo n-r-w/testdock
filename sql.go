@@ -44,9 +44,10 @@ func (d *testDB) connectSQLDB(ctx context.Context, testDatabase bool) (*sql.DB, 
 
 	d.logger.Info(ctx, "connecting to test database", "url", dbURL.string(true))
 
+	dsn := dbURL.string(false)
 	var db *sql.DB
-	err := d.retryConnect(ctx, dbURL.string(true), func() (err error) {
-		db, err = sql.Open(d.driver, dbURL.string(false))
+	err := d.retryConnect(ctx, dsn, func() (err error) {
+		db, err = sql.Open(d.driver, dsn)
 		if err != nil {
 			return err
 		}
@@ -57,12 +58,13 @@ func (d *testDB) connectSQLDB(ctx context.Context, testDatabase bool) (*sql.DB, 
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("connect url (%s): %w", dbURL.string(false), err)
+		return nil, fmt.Errorf("connect url (%s): %w", dbURL.string(true), err)
 	}
 
 	return db, nil
 }
 
+// createSQLDatabase creates an empty database or copies a prepared PostgreSQL source.
 func (d *testDB) createSQLDatabase(ctx context.Context) error {
 	d.logger.Info(ctx, "creating new test sql database", "dsn", d.dsnNoPass, "database", d.databaseName)
 
@@ -72,18 +74,40 @@ func (d *testDB) createSQLDatabase(ctx context.Context) error {
 	}
 	defer db.Close() //nolint:errcheck // Close only releases setup connection; keep ExecContext result.
 
+	if err = d.executeCreateDatabase(ctx, db.ExecContext); err != nil {
+		return err
+	}
+	d.logger.Info(ctx, "new test sql database created", "dsn", d.dsnNoPass, "database", d.databaseName)
+	return nil
+}
+
+// executeCreateDatabase executes generated database DDL on an admin pool or pinned connection.
+func (d *testDB) executeCreateDatabase(
+	ctx context.Context, exec func(context.Context, string, ...any) (sql.Result, error),
+) error {
 	// A template clone inherits the prepared schema and data without rerunning migrations.
 	createDatabaseQuery := fmt.Sprintf("CREATE DATABASE %s", d.databaseName)
 	if d.databaseTemplate != "" {
 		createDatabaseQuery += fmt.Sprintf(" TEMPLATE %s", d.databaseTemplate)
 	}
 
-	_, err = db.ExecContext(ctx, createDatabaseQuery)
+	create := func() error {
+		_, execErr := exec(ctx, createDatabaseQuery)
+		return execErr
+	}
+	var err error
+	switch {
+	case d.databaseTemplate != "":
+		err = retryPostgresOperation(ctx, d.logger, d.retryTimeout, d.totalRetryDuration,
+			"clone database", create, postgresObjectInUseSQLState)
+	case d.driver == pgxDriverName || d.driver == postgresDriverName:
+		err = retryPostgresOperation(ctx, d.logger, d.retryTimeout, d.totalRetryDuration, "create database", create)
+	default:
+		err = create()
+	}
 	if err != nil {
 		return fmt.Errorf("create db: %w", err)
 	}
-
-	d.logger.Info(ctx, "new test sql database created", "dsn", d.dsnNoPass, "database", d.databaseName)
 
 	return nil
 }

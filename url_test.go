@@ -1,6 +1,7 @@
 package testdock
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -208,6 +209,36 @@ func TestURL_String(t *testing.T) {
 
 			got := tt.url.string(false)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestRedactDSNPasswordOptions verifies errors mask both userinfo and PostgreSQL query passwords.
+func TestRedactDSNPasswordOptions(t *testing.T) {
+	t.Parallel()
+
+	// Arrange.
+	const base = "postgres://user:userinfo-secret@localhost:5432/postgres?pass%77ord=query-secret"
+	for _, key := range []string{"sslpassword", "SsLpAsSwOrD", "ssl%70assword"} {
+		t.Run(key, func(t *testing.T) {
+			t.Parallel()
+			dsn := base + "&" + key + "=tls-secret"
+			db := newDatabaseConfig(t, pgxDriverName, dsn)
+			require.NoError(t, db.prepareOptions(pgxDriverName, []Option{WithMode(RunModeExternal)}))
+
+			// Act.
+			echo := fmt.Errorf("opening %s: %w", dsn, testSQLStateError{state: "53300"})
+			redacted := redactDSNError(dsn, echo)
+			diagnostic := db.closeTimeoutDetails("pgxpool", nil)
+
+			// Assert.
+			for _, text := range []string{redactDSN(dsn), redacted.Error(), diagnostic} {
+				assert.Contains(t, text, key+"=*****")
+				assert.NotContains(t, text, "tls-secret")
+				assert.NotContains(t, text, "query-secret")
+				assert.NotContains(t, text, "userinfo-secret")
+			}
+			assert.True(t, hasSQLState(redacted, "53300"))
 		})
 	}
 }

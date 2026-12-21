@@ -98,7 +98,11 @@ func formatCloseTimeoutDiagnostics(d closeTimeoutDiagnostics) string {
 // closeTimeoutDetails builds diagnostics for a returned resource close timeout.
 func (d *testDB) closeTimeoutDetails(resource string, stats *pgxPoolCloseStats) string {
 	redactedDSN := d.redactedTestDSN()
-	goroutineDump := redactKnownSecrets(captureGoroutineDump(), d.rawTestDSN(), d.urlPassword())
+	secrets := []string{d.rawTestDSN()}
+	if d.url != nil {
+		secrets = append(secrets, d.url.passwordValues()...)
+	}
+	goroutineDump := redactKnownSecrets(captureGoroutineDump(), secrets...)
 
 	return formatCloseTimeoutDiagnostics(closeTimeoutDiagnostics{
 		TestName:      d.t.Name(),
@@ -127,15 +131,6 @@ func (d *testDB) rawTestDSN() string {
 	}
 
 	return d.url.replaceDatabase(d.databaseName).string(false)
-}
-
-// urlPassword returns the configured password for diagnostic redaction only.
-func (d *testDB) urlPassword() string {
-	if d.url == nil {
-		return ""
-	}
-
-	return d.url.Password
 }
 
 // captureGoroutineDump captures the runtime goroutine profile in panic-style text format.

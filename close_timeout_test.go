@@ -273,6 +273,13 @@ func newCloseTimeoutOptionTestDB() *testDB {
 		dockerImage:               "",
 		dockerSocketEndpoint:      "",
 		dockerEnv:                 nil,
+		dockerCmd:                 nil,
+		dockerCmdOverride:         false,
+		operationState:            nil,
+		dockerTmpfs:               nil,
+		dockerContainerID:         "",
+		maxParallelOperations:     maxParallelDatabaseOperations,
+		parallelOperationsSet:     false,
 	}
 }
 
