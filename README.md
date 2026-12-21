@@ -81,7 +81,7 @@ Thus, in this mode, the `dsn` parameter is used as a fallback if the environment
 
 Each `Get...` call creates an independent temporary database, so the call can be made inside a test that uses `t.Parallel()`. Keep the returned resource in that test; do not share it with other tests. TestDock registers cleanup through `testing.TB.Cleanup`.
 
-In Docker mode, calls with the same resolved DSN reuse one container. TestDock runs at most four database lifecycle operations concurrently per test process and DSN. Creation, automatic migrations, and cleanup share this limit, so waiting operations do not consume database connections. Separate `go test` package processes do not share the limiter. PostgreSQL cleanup retries `DROP DATABASE` after SQLSTATE `53300` using `WithRetryTimeout` and `WithTotalRetryDuration`; an exhausted cleanup error is logged without changing the test result.
+In Docker mode, calls with the same resolved DSN reuse one container and Docker assigns its host port. Use the returned `Informer` for the actual port. By default, TestDock admits up to four concurrent database lifecycle operations per DSN and test process. Separate `go test` package processes do not share the limiter.
 
 When a parent test has many PostgreSQL children with identical migrations and initial data, use `NewPostgresTemplate`. The parent prepares one source database, and each child receives an isolated physical clone through `PostgresTemplate.GetPgxPool`. The source remains alive until the parent and all its subtests complete.
 
@@ -148,6 +148,14 @@ func TestDatabaseGroup(t *testing.T) {
 
 `CREATE DATABASE ... TEMPLATE` copies database objects and data, but PostgreSQL does not copy database-level `GRANT` permissions or settings created through `ALTER DATABASE`.
 
+#### Sharing PostgreSQL templates across top-level tests
+
+Keep a `NewSharedPostgresTemplate(dsn, options...)` descriptor at package scope and call its `GetPgxPool(t)` from each test. Use `RunMain` to retain the Docker server across sequential tests. To share templates across processes, point all processes at the same external PostgreSQL server and admin database; an advisory lock coordinates publication there. Supply `WithPostgresTemplateKey(key)` when using `WithPostgresTemplateSetup`. A cold setup holds one database-operation slot; seed using the supplied pool instead of calling database helpers on the same DSN from the callback.
+
+For tests at different migration boundaries, use `NewPostgresVersionedTemplates(dsn, dir, factory, options...)` and call `GetPgxPool(t, version)`. A new version copies the highest matching earlier template known to the process and applies only pending migrations through the requested version. The factory must support `UpTo` and respect the copied migration history. Pass database options through `WithVersionedTemplateOptions` and identity through `WithVersionedTemplateKey`.
+
+Template names include the migration file contents and configured admin database. Use distinct template keys for different migration factories or setup behavior on the same files. In both Docker and external mode, each test's clone is dropped when it ends. Published templates remain on the server for reuse; use a test-only external server and remove unused `td_tpl_*` databases when no tests are using them.
+
 ### MongoDB Example
 
 ```go
@@ -179,22 +187,29 @@ func TestMongoDB(t *testing.T) {
 
 ### Retry and Connection Handling
 
-- `WithRetryTimeout(duration)`: Configure connection retry timeout (default 3s). Must be less than totalRetryDuration
+- `WithRetryTimeout(duration)`: Cap the exponential backoff interval before jitter (default 3s). Must be less than the total retry duration.
 - `WithTotalRetryDuration(duration)`: Configure total retry duration (default 30s). Must be greater than retryTimeout
 - `WithCloseTimeout(duration)`: Configure cleanup timeout for closing returned resources (default 30s). Must be greater than 0. It covers `pgxpool.Pool.Close`, `sql.DB.Close`, and `mongo.Client.Disconnect`. It does not cover SQL `DROP DATABASE`, MongoDB `Drop`, or Docker cleanup.
 
-`WithRetryTimeout` and `WithTotalRetryDuration` also control retries for PostgreSQL `SQLSTATE 53300` while a migration connection is being established. Migration execution itself is never retried.
+Readiness backoff starts at up to 50 ms. PostgreSQL operations retry capacity errors (`53300`), and template cloning and publication retry busy-source errors (`55006`). Migration execution itself is never retried. Exhausted database cleanup errors are logged without changing the test result.
 
 ### Docker Configuration
 
 - `WithDockerSocketEndpoint(endpoint)`: Custom Docker daemon socket
-- `WithDockerPort(port)`: Override container port mapping
+- `WithDockerPort(port)`: Override the container-side port; the host port is assigned dynamically.
+- `WithDockerCmd(cmd)`: Override the container command. Use `WithDockerCmd(nil)` to retain the image's CMD.
+- `WithDockerTmpfs(mounts)`: Specify tmpfs mounts by container path.
 - `WithUnsetProxyEnv(bool)`: Unset proxy environment variables
+
+Only PostgreSQL drivers using the official `postgres` repository get the default disposable-container tuning: `max_connections=1000`, `fsync=off`, `full_page_writes=off`, `synchronous_commit=off`, and `checkpoint_timeout=1h`. These settings trade crash durability for speed and do not apply to external servers or custom images.
+
+Use `func TestMain(m *testing.M) { os.Exit(testdock.RunMain(m)) }` to reuse containers across sequential tests. Completed test databases are still dropped; published templates remain available until the container is removed. If you already manage the lifecycle in `TestMain`, call `KeepDockerResources()` before the tests and `CloseDockerResources()` after their cleanups.
 
 If close timeout is reached, the test fails and later cleanup functions continue. A timeout usually means the test leaked a connection: `Rows` was not closed, `QueryRow` was used without `Scan`, or a transaction was not finished.
 
 ### Database Options
 
+- `WithMaxParallelOperations(n)`: Override the per-DSN limit with a positive value. A positive `TESTDOCK_MAX_PARALLEL_OPERATIONS` sets the default instead of `DefaultMaxParallelDatabaseOperations` (4). Explicit overrides apply to all callers sharing that DSN.
 - `WithConnectDatabase(name)`: Override connection database
 - `WithPrepareCleanUp(func)`: Custom cleanup handlers. The default is empty, but `GetPgxPool` and `GetPqConn` functions use it to automatically apply cleanup handlers to disconnect all users from the database before cleaning up.
 - `WithLogger(logger)`: Custom logging implementation
@@ -207,7 +222,7 @@ If close timeout is reached, the test fails and later cleanup functions continue
 
 ## Migrations
 
-TestDock supports two popular migration tools:
+Goose and golang-migrate verbose output is disabled by default. Set `TESTDOCK_VERBOSE_MIGRATIONS=1` to enable it, or override the environment with `GooseMigrateFactoryWithVerbose` or `NewGolangMigrateLoggerWithVerbose`.
 
 ### Goose Migrations (SQL databases only)
 

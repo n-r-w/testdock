@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -143,7 +144,7 @@ func parseURL(connStr string) (*dbURL, error) {
 	return u, nil
 }
 
-// string returns the connection string representation of the URL.
+// string returns the connection string, optionally masking userinfo and query passwords.
 func (u *dbURL) string(hidePassword bool) string {
 	if u == nil {
 		return ""
@@ -209,11 +210,67 @@ func (u *dbURL) string(hidePassword bool) string {
 			}
 			writeString(k)
 			writeString("=")
-			writeString(u.Options[k])
+			value := u.Options[k]
+			if hidePassword {
+				if isPasswordOption(k) {
+					value = "*****"
+				}
+			}
+			writeString(value)
 		}
 	}
 
 	return b.String()
+}
+
+// isPasswordOption recognizes PostgreSQL login and private-key password options.
+func isPasswordOption(option string) bool {
+	key, err := url.QueryUnescape(option)
+	return err == nil && (strings.EqualFold(key, "password") || strings.EqualFold(key, "sslpassword"))
+}
+
+// passwordValues lists known credentials that may appear outside a rendered DSN in close diagnostics.
+func (u *dbURL) passwordValues() []string {
+	values := []string{u.Password}
+	for key, value := range u.Options {
+		if !isPasswordOption(key) {
+			continue
+		}
+		values = append(values, value)
+		if decoded, err := url.QueryUnescape(value); err == nil && decoded != value {
+			values = append(values, decoded)
+		}
+	}
+	return values
+}
+
+// redactDSN hides credentials in DSNs shown in diagnostics.
+func redactDSN(dsn string) string {
+	u, err := parseURL(dsn)
+	if err != nil {
+		return "[invalid DSN]"
+	}
+	return u.string(true)
+}
+
+// dsnError masks a DSN in an underlying error without discarding its type.
+type dsnError struct {
+	message string // redacted error message
+	cause   error  // original error for errors.Is and errors.As
+}
+
+// Error returns the redacted error message.
+func (e dsnError) Error() string { return e.message }
+
+// Unwrap returns the original error for programmatic inspection.
+func (e dsnError) Unwrap() error { return e.cause }
+
+// redactDSNError masks an echoed connection string while preserving the original cause.
+func redactDSNError(dsn string, err error) error {
+	if err == nil || dsn == "" || !strings.Contains(err.Error(), dsn) {
+		return err
+	}
+	return dsnError{message: strings.ReplaceAll(err.Error(), dsn, redactDSN(dsn)), cause: err}
 }
 
 // clone returns a copy of the URL.

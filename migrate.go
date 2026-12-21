@@ -213,8 +213,20 @@ var (
 // GooseMigrateFactory creates a new migrator for https://github.com/pressly/goose.
 func GooseMigrateFactory(dialect goose.Dialect, driver string) MigrateFactory {
 	return func(t testing.TB, dsn, migrationsDir string, logger ctxlog.ILogger) (Migrator, error) {
-		return newGooseMigrator(t, dialect, driver, dsn, migrationsDir, logger)
+		return newGooseMigrator(t, dialect, driver, dsn, migrationsDir, logger, verboseMigrations())
 	}
+}
+
+// GooseMigrateFactoryWithVerbose creates a Goose factory with explicit logging verbosity.
+func GooseMigrateFactoryWithVerbose(dialect goose.Dialect, driver string, verbose bool) MigrateFactory {
+	return func(t testing.TB, dsn, migrationsDir string, logger ctxlog.ILogger) (Migrator, error) {
+		return newGooseMigrator(t, dialect, driver, dsn, migrationsDir, logger, verbose)
+	}
+}
+
+// verboseMigrations reads the process default for migration-tool logging.
+func verboseMigrations() bool {
+	return os.Getenv("TESTDOCK_VERBOSE_MIGRATIONS") == "1"
 }
 
 // gooseMigrator is a migrator for goose.
@@ -231,15 +243,16 @@ func newGooseMigrator(
 	dialect goose.Dialect,
 	driver, dsn, migrationsDir string,
 	logger ctxlog.ILogger,
+	verbose bool,
 ) (*gooseMigrator, error) {
 	conn, err := sql.Open(driver, dsn)
 	if err != nil {
-		return nil, fmt.Errorf("sql open url (%s): %w", dsn, err)
+		return nil, fmt.Errorf("sql open url (%s): %w", redactDSN(dsn), redactDSNError(dsn, err))
 	}
 
 	p, err := goose.NewProvider(dialect, conn, os.DirFS(migrationsDir),
 		goose.WithLogger(NewGooseLogger(t, logger)),
-		goose.WithVerbose(true),
+		goose.WithVerbose(verbose),
 	)
 	if err != nil {
 		_ = conn.Close()
@@ -301,7 +314,7 @@ func newGolangMigrateMigrator(dsn, migrationsDir string, logger ctxlog.ILogger) 
 
 	m, err := migrate.New("file://"+migrationsDir, dsn)
 	if err != nil {
-		return nil, fmt.Errorf("new migrate: %w", err)
+		return nil, fmt.Errorf("new migrate: %w", redactDSNError(dsn, err))
 	}
 
 	m.Log = NewGolangMigrateLogger(logger)
@@ -372,12 +385,18 @@ func (l GooseLogger) Printf(format string, v ...any) {
 
 // GolangMigrateLogger is a logger for golang-migrate.
 type GolangMigrateLogger struct {
-	l ctxlog.ILogger
+	l       ctxlog.ILogger // destination for migration output
+	verbose bool           // whether golang-migrate should generate verbose output
 }
 
-// NewGolangMigrateLogger creates a new golang-migrate logger.
+// NewGolangMigrateLogger creates a quiet logger unless TESTDOCK_VERBOSE_MIGRATIONS is 1.
 func NewGolangMigrateLogger(l ctxlog.ILogger) *GolangMigrateLogger {
-	return &GolangMigrateLogger{l: l}
+	return NewGolangMigrateLoggerWithVerbose(l, verboseMigrations())
+}
+
+// NewGolangMigrateLoggerWithVerbose creates a logger with explicit verbosity.
+func NewGolangMigrateLoggerWithVerbose(l ctxlog.ILogger, verbose bool) *GolangMigrateLogger {
+	return &GolangMigrateLogger{l: l, verbose: verbose}
 }
 
 // Printf logs a message.
@@ -385,7 +404,7 @@ func (g *GolangMigrateLogger) Printf(format string, v ...any) {
 	g.l.Info(context.Background(), fmt.Sprintf(format, v...))
 }
 
-// Verbose returns true.
-func (*GolangMigrateLogger) Verbose() bool {
-	return true
+// Verbose reports whether golang-migrate should generate verbose output.
+func (g *GolangMigrateLogger) Verbose() bool {
+	return g.verbose
 }

@@ -3,7 +3,10 @@ package testdock
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -82,7 +85,30 @@ func WithDockerPort(dockerPort int) Option {
 	}
 }
 
-// WithRetryTimeout sets the timeout for connecting to the database.
+// WithDockerCmd sets the arguments passed to the Docker image entrypoint.
+func WithDockerCmd(cmd []string) Option {
+	cmd = slices.Clone(cmd)
+	return func(o *testDB) {
+		o.dockerCmd = cmd
+		o.dockerCmdOverride = true
+	}
+}
+
+// WithDockerTmpfs mounts tmpfs at the given container paths with Docker mount options.
+func WithDockerTmpfs(tmpfs map[string]string) Option {
+	tmpfs = maps.Clone(tmpfs)
+	return func(o *testDB) { o.dockerTmpfs = tmpfs }
+}
+
+// WithMaxParallelOperations sets the shared database lifecycle limit for the resolved DSN.
+func WithMaxParallelOperations(limit int) Option {
+	return func(o *testDB) {
+		o.maxParallelOperations = limit
+		o.parallelOperationsSet = true
+	}
+}
+
+// WithRetryTimeout sets the maximum backoff interval for retryable database operations.
 // The default is 3 second. Must be less than totalRetryDuration.
 func WithRetryTimeout(retryTimeout time.Duration) Option {
 	return func(o *testDB) {
@@ -173,11 +199,15 @@ func WithConnectDatabase(connectDatabase string) Option {
 	}
 }
 
+// prepareOptions resolves and validates configuration before connecting to the server.
 func (d *testDB) prepareOptions(driver string, options []Option) error {
 	for _, o := range options {
 		o(d)
 	}
 
+	if err := d.prepareParallelOperations(); err != nil {
+		return err
+	}
 	if d.totalRetryDuration <= d.retryTimeout {
 		return errors.New("totalRetryDuration must be greater than retryTimeout")
 	}
@@ -223,6 +253,25 @@ func (d *testDB) prepareOptions(driver string, options []Option) error {
 	dbName := fmt.Sprintf("t_%s_%s", time.Now().Format("2006_0102_1504_05"), uuid.New().String())
 	d.databaseName = strings.ReplaceAll(dbName, "-", "")
 
+	return d.validateMigrationOptions()
+}
+
+// prepareParallelOperations uses a valid environment default unless an explicit limit was supplied.
+func (d *testDB) prepareParallelOperations() error {
+	if !d.parallelOperationsSet {
+		d.maxParallelOperations = maxParallelDatabaseOperations
+		if limit, err := strconv.Atoi(os.Getenv("TESTDOCK_MAX_PARALLEL_OPERATIONS")); err == nil && limit > 0 {
+			d.maxParallelOperations = limit
+		}
+	}
+	if d.maxParallelOperations <= 0 {
+		return errors.New("max parallel operations must be greater than 0")
+	}
+	return nil
+}
+
+// validateMigrationOptions checks configuration before starting a migration.
+func (d *testDB) validateMigrationOptions() error {
 	if (d.migrateFactory == nil) != (d.migrationsDir == "") {
 		return errors.New("MigrateFactory and migrationsDir must be set together")
 	}
@@ -230,7 +279,7 @@ func (d *testDB) prepareOptions(driver string, options []Option) error {
 		return errors.New("migration target version requires migrationsDir and MigrateFactory")
 	}
 	if d.hasMigrationTargetVersion {
-		if err = validateMigrationVersion(d.migrationTargetVersion); err != nil {
+		if err := validateMigrationVersion(d.migrationTargetVersion); err != nil {
 			return fmt.Errorf("migration target version: %w", err)
 		}
 	}
@@ -245,6 +294,10 @@ func (d *testDB) prepareDockerOptions(p *dbURL) error {
 	}
 	if d.dockerImage == "" {
 		d.dockerImage = "latest"
+	}
+	if !d.dockerCmdOverride && d.dockerRepository == postgresName &&
+		(d.driver == pgxDriverName || d.driver == postgresDriverName) {
+		d.dockerCmd = postgresDockerCommand()
 	}
 	if d.dockerPort > 0 {
 		return nil

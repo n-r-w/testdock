@@ -2,11 +2,15 @@ package testdock
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
+	"net"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/cenkalti/backoff/v5"
@@ -14,236 +18,209 @@ import (
 	"github.com/ory/dockertest/v3/docker"
 )
 
-// we ensure the creation of docker resources only once for all tests.
-//
-//nolint:gochecknoglobals // used to synchronize access to the same database connection string across tests.
+//nolint:gochecknoglobals // Docker leases are shared by all tests in the process.
 var (
-	globalDockerMu        sync.Mutex
-	globalDockerResources = make(map[string]*dockerResourceInfo)
-	globalDockerPool      *dockertest.Pool
+	// dockerLifetimeMu excludes acquisitions and releases while closing all Docker resources.
+	dockerLifetimeMu sync.RWMutex
+	// dockerKeepAlive retains idle containers until explicit shutdown; guarded by dockerLifetimeMu.
+	dockerKeepAlive bool
+	// dockerResourcesMu protects concurrent lookups for different DSNs.
+	dockerResourcesMu sync.Mutex
+	// dockerResources indexes containers by the original DSN.
+	dockerResources = make(map[string]*dockerResourceInfo)
 )
 
+// dockerResourceInfo tracks a container and its active leases for one DSN.
 type dockerResourceInfo struct {
-	resource *dockertest.Resource
-	port     int
-	count    int
-	mu       sync.Mutex
+	pool        *dockertest.Pool     // client that created and owns the container
+	resource    *dockertest.Resource // Docker handle used for cleanup
+	port        int                  // published host port
+	containerID string               // name-independent identity of the container
+	count       int                  // number of live leases, guarded by per-DSN infrastructure coordination
 }
 
-// createDockerResources create a pool and a resource for creating a test database in docker.
-func (d *testDB) createDockerResources(ctx context.Context) error {
-	globalDockerMu.Lock()
+// KeepDockerResources keeps Docker containers alive between tests until CloseDockerResources.
+func KeepDockerResources() {
+	dockerLifetimeMu.Lock()
+	defer dockerLifetimeMu.Unlock()
+	dockerKeepAlive = true
+}
 
-	info, ok := globalDockerResources[d.dsn]
-	if !ok {
-		info = &dockerResourceInfo{}
+// CloseDockerResources disables retention and purges all managed Docker containers.
+// Normally it should be called after all tests and their cleanups have finished.
+func CloseDockerResources() {
+	dockerLifetimeMu.Lock()
+	defer dockerLifetimeMu.Unlock()
+	dockerKeepAlive = false
+	for dsn, info := range dockerResources {
+		if err := info.purge(context.Background()); err != nil {
+			slog.Error("failed to purge Docker resource", "error", err, "container", info.containerID)
+		}
+		delete(dockerResources, dsn)
+	}
+}
+
+// shouldDropDatabase reports whether a database must be removed separately from its container.
+func (d *testDB) shouldDropDatabase() bool {
+	if d.mode != RunModeDocker {
+		return true
 	}
 
-	logDsn := d.dsnNoPass
-	if globalDockerPool == nil {
-		if err := d.createDockerPoolLocked(ctx); err != nil {
-			globalDockerMu.Unlock()
+	dockerLifetimeMu.RLock()
+	defer dockerLifetimeMu.RUnlock()
+	return dockerKeepAlive
+}
+
+// RunMain retains Docker containers during m.Run and releases them before returning its exit code.
+func RunMain(m *testing.M) int {
+	KeepDockerResources()
+	defer CloseDockerResources()
+	return m.Run()
+}
+
+// createDockerResources takes a lease while the per-DSN infrastructure lock is held.
+func (d *testDB) createDockerResources(ctx context.Context, state *databaseConcurrencyState) error {
+	dockerLifetimeMu.RLock()
+	defer dockerLifetimeMu.RUnlock()
+	dockerResourcesMu.Lock()
+	info := dockerResources[d.dsn]
+	dockerResourcesMu.Unlock()
+	if info == nil {
+		var err error
+		info, err = d.createDockerResource(ctx)
+		if err != nil {
 			return err
 		}
-
-		defer d.clearDockerPoolWhenUnused(ctx)
+		dockerResourcesMu.Lock()
+		dockerResources[d.dsn] = info
+		dockerResourcesMu.Unlock()
 	}
-
-	globalDockerMu.Unlock()
-
-	info.mu.Lock()
-	defer info.mu.Unlock()
-
-	if info.count > 0 {
-		d.url.Port = info.port
-		d.logger.Info(ctx, "use existing resources", "component", "docker", "dsn", logDsn)
-	} else if err := d.createDockerResource(ctx, info, logDsn); err != nil {
-		return err
-	}
-
-	globalDockerMu.Lock()
-	globalDockerResources[d.dsn] = info
-	globalDockerMu.Unlock()
-
+	d.url.Port = info.port
+	d.dockerContainerID = info.containerID
 	info.count++
-	d.registerDockerResourceCleanup(info, logDsn)
-
-	return nil
-}
-
-// createDockerPoolLocked creates the global Docker pool while globalDockerMu is held.
-func (d *testDB) createDockerPoolLocked(ctx context.Context) error {
-	var err error
-	globalDockerPool, err = dockertest.NewPool(d.dockerSocketEndpoint)
-	if err != nil {
-		return fmt.Errorf("dockertest NewPool: %w", err)
-	}
-
-	if d.unsetProxyEnv {
-		d.unsetDockerProxyEnv(ctx)
-	}
-
-	if err = globalDockerPool.Client.Ping(); err != nil {
-		return fmt.Errorf("dockertest ping: %w", err)
-	}
-
-	d.logger.Info(ctx, "pool created", "component", "docker")
-
+	d.registerDockerResourceCleanup(info, state)
 	return nil
 }
 
 // unsetDockerProxyEnv removes proxy variables that can affect Docker client calls.
 func (d *testDB) unsetDockerProxyEnv(ctx context.Context) {
-	proxyEnv := []string{
-		"HTTP_PROXY",
-		"HTTPS_PROXY",
-		"ALL_PROXY",
-		"http_proxy",
-		"https_proxy",
-		"all_proxy",
-	}
-	for _, env := range proxyEnv {
-		if os.Getenv(env) == "" {
-			continue
+	for _, env := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		if os.Getenv(env) != "" {
+			d.logger.Info(ctx, "unset proxy env", "component", "docker", "env", env)
+			_ = os.Unsetenv(env)
 		}
-
-		d.logger.Info(ctx, "unset proxy env", "component", "docker", "env", env)
-		_ = os.Unsetenv(env)
 	}
 }
 
-// clearDockerPoolWhenUnused clears the global Docker pool if no resources were registered.
-func (d *testDB) clearDockerPoolWhenUnused(ctx context.Context) {
-	globalDockerMu.Lock()
-	defer globalDockerMu.Unlock()
-
-	if len(globalDockerResources) != 0 {
-		return
+// createDockerResource starts a container and reads its Docker-assigned host port.
+func (d *testDB) createDockerResource(ctx context.Context) (*dockerResourceInfo, error) {
+	host := d.url.Host
+	if host == "localhost" {
+		host = "127.0.0.1"
 	}
-
-	globalDockerPool = nil
-	d.logger.Info(ctx, "pool purged", "component", "docker")
+	if net.ParseIP(host) == nil {
+		return nil, fmt.Errorf("docker bind host must be an IP address or localhost: %q", host)
+	}
+	pool, err := dockertest.NewPool(d.dockerSocketEndpoint)
+	if err != nil {
+		return nil, fmt.Errorf("dockertest NewPool: %w", err)
+	}
+	if d.unsetProxyEnv {
+		d.unsetDockerProxyEnv(ctx)
+	}
+	if err = pool.Client.Ping(); err != nil {
+		return nil, fmt.Errorf("dockertest ping: %w", err)
+	}
+	dockerPort := strconv.Itoa(d.dockerPort) + "/tcp"
+	runOptions := &dockertest.RunOptions{ //nolint:exhaustruct // Optional SDK fields use their documented defaults.
+		Repository:   d.dockerRepository,
+		Tag:          d.dockerImage,
+		Env:          d.dockerEnv,
+		Cmd:          d.dockerCmd,
+		PortBindings: map[docker.Port][]docker.PortBinding{docker.Port(dockerPort): {{HostIP: host, HostPort: ""}}},
+	}
+	hostConfig := func(config *docker.HostConfig) {
+		config.AutoRemove = true
+		config.PublishAllPorts = false
+		config.RestartPolicy = docker.RestartPolicy{Name: "no", MaximumRetryCount: 0}
+		if len(d.dockerTmpfs) != 0 {
+			config.Tmpfs = maps.Clone(d.dockerTmpfs)
+		}
+	}
+	resource, err := d.runDockerWithRetry(ctx, func() (*dockertest.Resource, error) {
+		return pool.RunWithOptions(runOptions, hostConfig)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("dockertest RunWithOptions: %w", err)
+	}
+	port, err := strconv.Atoi(resource.GetPort(dockerPort))
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("read Docker host port: %w", err), pool.Purge(resource))
+	}
+	d.logger.Info(ctx, "resources created", "component", "docker", "dsn", d.dsnNoPass, "port", port)
+	return &dockerResourceInfo{
+		pool: pool, resource: resource, port: port, containerID: resource.Container.ID, count: 0,
+	}, nil
 }
 
-// createDockerResource creates a Docker resource and retries while Docker holds the previous port.
-func (d *testDB) createDockerResource(ctx context.Context, info *dockerResourceInfo, logDsn string) error {
+// runDockerWithRetry preserves retries of transient starts without changing the host port binding.
+func (d *testDB) runDockerWithRetry(
+	ctx context.Context, start func() (*dockertest.Resource, error),
+) (*dockertest.Resource, error) {
 	const (
 		maxAttempts = 10
-		sleepTime   = 5 * time.Second
+		retryDelay  = 5 * time.Second
 	)
-
-	var (
-		attempt    int
-		dockerPort = fmt.Sprintf("%d/tcp", d.dockerPort)
-		err        error
+	return backoff.Retry(ctx, start,
+		backoff.WithBackOff(backoff.NewConstantBackOff(retryDelay)),
+		backoff.WithMaxTries(maxAttempts), backoff.WithMaxElapsedTime(0),
+		backoff.WithNotify(func(err error, delay time.Duration) {
+			d.logger.Info(ctx, "RunWithOptions failed",
+				"component", "docker", "dsn", d.dsnNoPass, "retry_delay", delay, "error", err)
+		}),
 	)
-	for {
-		runOptions := &dockertest.RunOptions{ //nolint:exhaustruct // optional SDK fields use zero values.
-			Repository: d.dockerRepository,
-			Tag:        d.dockerImage,
-			Env:        d.dockerEnv,
-			PortBindings: map[docker.Port][]docker.PortBinding{
-				docker.Port(dockerPort): {{
-					HostIP:   d.url.Host,
-					HostPort: strconv.Itoa(d.url.Port),
-				}},
-			},
-		}
-		info.resource, err = globalDockerPool.RunWithOptions(runOptions, func(config *docker.HostConfig) {
-			config.AutoRemove = true
-			config.RestartPolicy = docker.RestartPolicy{Name: "no", MaximumRetryCount: 0}
-		})
-		if err == nil {
-			break
-		}
-
-		if isDockerBindError(err) {
-			d.logger.Info(ctx, "port is already allocated, trying next port", "dsn", logDsn, "next_port", d.url.Port+1)
-			d.url.Port++
-			continue
-		}
-
-		attempt++
-		if attempt >= maxAttempts {
-			break
-		}
-
-		d.logger.Info(ctx, "RunWithOptions failed", "component", "docker", "dsn", logDsn, "attempt", attempt, "error", err)
-		time.Sleep(sleepTime)
-	}
-
-	if err != nil {
-		return fmt.Errorf("dockertest RunWithOptions: %w", err)
-	}
-
-	info.port = d.url.Port
-	d.logger.Info(ctx, "resources created", "component", "docker", "dsn", logDsn)
-
-	return nil
 }
 
-// isDockerBindError checks errors reported when a Docker port is already allocated.
-func isDockerBindError(err error) bool {
-	bindErrors := []string{
-		"address already in use",
-		"port is already allocated",
-		"failed to bind host port",
-	}
-	for _, bindError := range bindErrors {
-		if strings.Contains(err.Error(), bindError) {
-			return true
-		}
-	}
-
-	return false
-}
-
-// registerDockerResourceCleanup removes the shared Docker resource after the last user test.
-func (d *testDB) registerDockerResourceCleanup(info *dockerResourceInfo, logDsn string) {
+// registerDockerResourceCleanup releases the lease after database and connection cleanup.
+func (d *testDB) registerDockerResourceCleanup(info *dockerResourceInfo, state *databaseConcurrencyState) {
 	d.t.Cleanup(func() {
-		cleanupCtx := context.Background()
-
-		info.mu.Lock()
-		defer info.mu.Unlock()
-		info.count--
-
-		if info.count != 0 {
-			return
+		if err := state.initializeInfrastructure(func() error { return d.releaseDockerResource(info) }); err != nil {
+			d.logger.Info(context.Background(), "failed to purge Docker resource", "error", err)
 		}
-
-		globalDockerMu.Lock()
-		defer globalDockerMu.Unlock()
-
-		delete(globalDockerResources, d.dsn)
-		d.purgeDockerResource(cleanupCtx, info, logDsn)
 	})
 }
 
-// purgeDockerResource purges the Docker resource with retries.
-func (d *testDB) purgeDockerResource(ctx context.Context, info *dockerResourceInfo, logDsn string) {
-	const (
-		maxTime      = 10 * time.Second
-		retryTimeout = 1 * time.Second
-	)
-	var attempt int
+// releaseDockerResource purges the container when the final lease ends and retention is disabled.
+func (d *testDB) releaseDockerResource(info *dockerResourceInfo) error {
+	dockerLifetimeMu.RLock()
+	defer dockerLifetimeMu.RUnlock()
+	dockerResourcesMu.Lock()
+	if dockerResources[d.dsn] != info {
+		dockerResourcesMu.Unlock()
+		return nil
+	}
+	info.count--
+	purge := info.count == 0 && !dockerKeepAlive
+	if purge {
+		delete(dockerResources, d.dsn)
+	}
+	dockerResourcesMu.Unlock()
+	if purge {
+		return info.purge(context.Background())
+	}
+	return nil
+}
 
-	operation := func() (struct{}, error) {
-		if purgeErr := globalDockerPool.Purge(info.resource); purgeErr != nil {
-			attempt++
-			d.logger.Info(ctx, "purge attempt failed",
-				"component", "docker", "dsn", logDsn, "attempt", attempt, "error", purgeErr)
-			return struct{}{}, purgeErr
+// purge retries removal through short Docker daemon failures.
+func (info *dockerResourceInfo) purge(ctx context.Context) error {
+	const maxTime = 10 * time.Second
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
+		purgeErr := info.pool.Purge(info.resource)
+		var missing *docker.NoSuchContainer
+		if errors.As(purgeErr, &missing) {
+			purgeErr = nil
 		}
-		return struct{}{}, nil
-	}
-
-	if _, retryErr := backoff.Retry(ctx, operation,
-		backoff.WithBackOff(backoff.NewConstantBackOff(retryTimeout)),
-		backoff.WithMaxElapsedTime(maxTime)); retryErr != nil {
-		d.logger.Info(ctx, "purge failed after retries",
-			"component", "docker", "dsn", logDsn, "attempt", attempt, "error", retryErr)
-		return
-	}
-
-	d.logger.Info(ctx, "resources purged successfully", "component", "docker", "dsn", logDsn, "attempts", attempt)
+		return struct{}{}, purgeErr
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(time.Second)), backoff.WithMaxElapsedTime(maxTime))
+	return err
 }

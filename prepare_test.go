@@ -9,6 +9,50 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestDatabaseConcurrencyStateResizes verifies growth admits work and shrinkage drains it first.
+func TestDatabaseConcurrencyStateResizes(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		// Arrange.
+		state := newDatabaseConcurrencyState()
+		state.setLimit(1)
+		var workers sync.WaitGroup
+		started := make(chan struct{}, 3)
+		release := make(chan struct{})
+		for range cap(started) {
+			workers.Go(func() {
+				_ = state.runDatabaseOperation(func() error {
+					started <- struct{}{}
+					<-release
+					return nil
+				})
+			})
+		}
+		synctest.Wait()
+		initialAdmissions := len(started)
+
+		// Act: Admit one more worker, then shrink below the active count.
+		state.setLimit(2)
+		synctest.Wait()
+		afterGrowth := len(started)
+		state.setLimit(1)
+		release <- struct{}{}
+		synctest.Wait()
+		afterOneRelease := len(started)
+		release <- struct{}{}
+		synctest.Wait()
+		afterDrain := len(started)
+		close(release)
+		workers.Wait()
+
+		// Assert.
+		assert.Equal(t, 1, initialAdmissions)
+		assert.Equal(t, 2, afterGrowth)
+		assert.Equal(t, 2, afterOneRelease)
+		assert.Equal(t, 3, afterDrain)
+	})
+}
+
 // TestDatabaseConcurrencyStateLimitsOperations verifies that preparation and cleanup for one DSN
 // share a single capacity limit.
 func TestDatabaseConcurrencyStateLimitsOperations(t *testing.T) {

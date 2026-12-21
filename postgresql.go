@@ -15,8 +15,10 @@ import (
 const (
 	// pgxDriverName identifies the pgx database/sql driver and migration adapter.
 	pgxDriverName = "pgx"
+	// postgresName is the name used by lib/pq, the official Docker repository, and the server executable.
+	postgresName = "postgres"
 	// postgresDriverName identifies the lib/pq database/sql driver and migration adapter.
-	postgresDriverName = "postgres"
+	postgresDriverName = postgresName
 )
 
 // GetPgxPool inits a test postgresql (pgx driver) database, applies migrations,
@@ -28,23 +30,33 @@ func GetPgxPool(tb testing.TB, dsn string, opt ...Option) (*pgxpool.Pool, Inform
 
 	tDB := newTDB(ctx, tb, pgxDriverName, dsn, getPostgresOptions(tb, dsn, opt...))
 
-	db, err := tDB.connectPgxDB(ctx)
+	return tDB.openTestPgxPool(ctx)
+}
+
+// openTestPgxPool closes the returned pool before the database cleanup runs.
+func (d *testDB) openTestPgxPool(ctx context.Context) (*pgxpool.Pool, Informer) {
+	d.t.Helper()
+	pool, err := d.connectPgxDB(ctx)
 	if err != nil {
-		tb.Fatalf("cannot connect to postgres: %v", err)
+		d.t.Fatalf("cannot connect to postgres: %v", err)
 	}
 
-	tb.Cleanup(func() {
-		if closeErr := closeResourceWithTimeout(tDB.closeTimeout, func() error {
-			db.Close()
-			return nil
-		}, func() string {
-			return tDB.closeTimeoutDetails("pgxpool", snapshotPgxPoolStats(db))
-		}); closeErr != nil {
-			tb.Errorf("%v", closeErr)
+	d.t.Cleanup(func() {
+		if closeErr := d.closePgxPool(pool, "pgxpool"); closeErr != nil {
+			d.t.Errorf("%v", closeErr)
 		}
 	})
+	return pool, d
+}
 
-	return db, tDB
+// closePgxPool bounds release of PostgreSQL connections and reports outstanding leases.
+func (d *testDB) closePgxPool(pool *pgxpool.Pool, label string) error {
+	return closeResourceWithTimeout(d.closeTimeout, func() error {
+		pool.Close()
+		return nil
+	}, func() string {
+		return d.closeTimeoutDetails(label, snapshotPgxPoolStats(pool))
+	})
 }
 
 // GetPqConn inits a test postgresql (pq driver) database, applies migrations,
@@ -88,8 +100,9 @@ func (d *testDB) connectPgxDB(ctx context.Context) (*pgxpool.Pool, error) {
 	dbURL := d.url.replaceDatabase(d.databaseName)
 	d.logger.Info(ctx, "connecting to test database", "url", dbURL.string(true))
 
-	err := d.retryConnect(ctx, dbURL.string(true), func() (err error) {
-		db, err = pgxpool.New(ctx, dbURL.string(false))
+	dsn := dbURL.string(false)
+	err := d.retryConnect(ctx, dsn, func() (err error) {
+		db, err = pgxpool.New(ctx, dsn)
 		if err != nil {
 			return err
 		}
@@ -100,44 +113,48 @@ func (d *testDB) connectPgxDB(ctx context.Context) (*pgxpool.Pool, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("connect postgres url (%s): %w", dbURL.string(false), err)
+		return nil, fmt.Errorf("connect postgres url (%s): %w", dbURL.string(true), err)
 	}
 
 	return db, nil
 }
 
+// postgresDisconnectQuery terminates sessions that could block a database rename or drop.
+const postgresDisconnectQuery = `SELECT pg_terminate_backend(pid)
+	FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`
+
 // disconnectUsers disconnects users before deleting the database.
 func disconnectUsers(db *sql.DB, databaseName string) error {
-	_, err := db.ExecContext(context.Background(),
-		`SELECT pg_terminate_backend(pg_stat_activity.pid) 
-				FROM pg_stat_activity 
-				WHERE datname = $1 AND pid <> pg_backend_pid()`,
-		databaseName)
+	_, err := db.ExecContext(context.Background(), postgresDisconnectQuery, databaseName)
 	return err
+}
+
+// postgresDockerCommand tunes disposable containers using the official Postgres image.
+func postgresDockerCommand() []string {
+	const setting = "-c"
+	return []string{postgresName, setting, "max_connections=1000", setting, "fsync=off",
+		setting, "full_page_writes=off", setting, "synchronous_commit=off", setting, "checkpoint_timeout=1h"}
 }
 
 // getPostgresOptions returns the options for the postgresql database.
 func getPostgresOptions(tb testing.TB, dsn string, opt ...Option) []Option {
 	tb.Helper()
 
-	url, err := parseURL(dsn)
-	if err != nil {
-		tb.Fatalf("failed to parse dsn: %v", err)
-	}
-
 	optPrepared := make([]Option, 0, len(opt))
 	optPrepared = append(optPrepared,
-		WithDockerRepository("postgres"),
+		WithDockerRepository(postgresName),
 		WithPrepareCleanUp(disconnectUsers),
-		WithDockerEnv([]string{
+	)
+
+	// A Docker DSN supplies image initialization settings. Auto may instead use an external DSN
+	// from the environment, so validate the input only after resolving the mode.
+	if url, err := parseURL(dsn); err == nil {
+		optPrepared = append(optPrepared, WithDockerEnv([]string{
 			fmt.Sprintf("POSTGRES_USER=%s", url.User),
 			fmt.Sprintf("POSTGRES_PASSWORD=%s", url.Password),
 			fmt.Sprintf("POSTGRES_DB=%s", url.Database),
-			"listen_addresses = '*'",
-			"max_connections = 1000",
-		}),
-	)
-
+		}))
+	}
 	optPrepared = append(optPrepared, opt...)
 
 	return optPrepared
